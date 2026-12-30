@@ -22,14 +22,22 @@ def check_args_torchrun_main(args):
     assert args.total_batch_size % args.batch_size == 0, "total_batch_size must be divisible by batch_size"
 
     if args.max_train_tokens is not None:
-        args.num_training_steps = args.max_train_tokens // args.total_batch_size
+        # tokens per update step = sequences * max_length (original code divided by sequences only)
+        args.num_training_steps = args.max_train_tokens // (args.total_batch_size * args.max_length)
         logger.info(f"Training for {args.num_training_steps} update steps")
     
     if args.beta2 is None:
         if "lion" in args.optimizer:
             args.beta2 = 0.99
-        elif "adam" in args.optimizer:
+        elif "adam" in args.optimizer or "muon" in args.optimizer:
             args.beta2 = 0.999
+
+    if getattr(args, "warmup_ratio", None) is not None:
+        args.warmup_steps = int(args.warmup_ratio * args.num_training_steps)
+
+    tokens_per_step = args.total_batch_size * args.max_length
+    if getattr(args, "eval_every_tokens", None) is not None:
+        args.eval_every = max(1, args.eval_every_tokens // tokens_per_step)
 
     if not len(args.wandb_tags):
         get_pretraining_name_and_tags(args)
@@ -82,6 +90,13 @@ def get_pretraining_name_and_tags(args):
     if "sgd" in args.optimizer:
         args.wandb_name += f"-nesterov-{int(args.nesterov)}-momentum-{args.beta1}-sign-{int(args.sgd_sign_update)}"
         args.wandb_tags += ['nesterov' if args.reset_statistics else 'no-nesterov', f"momentum_{args.beta1}", 'sign' if args.sgd_sign_update else 'no-sign']
+
+    if "muon" in args.optimizer:
+        args.wandb_name += f"-mom-{args.muon_momentum}-scale-{args.muon_scale}"
+        args.wandb_tags += [f"muon_scale_{args.muon_scale}"]
+    if args.optimizer == "frugal_muon":
+        args.wandb_name += f"-lmo-{args.lmo}-dens-{args.density}-gap-{args.update_gap}-reset-{int(args.reset_statistics)}"
+        args.wandb_tags += ["lmo_" + args.lmo, "dens" + str(args.density), "gap_" + str(args.update_gap)]
 
     if any(keyword in args.optimizer for keyword in ["galore", "coord", "block"]):
         args.wandb_name += f"-{args.proj_params_lr_scale}-gap-{args.update_gap}-dens-{args.density}-reset-{int(args.reset_statistics)}-inactive-{args.inactive_update_rule}-{args.inactive_lr_scale}-"

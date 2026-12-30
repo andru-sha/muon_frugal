@@ -39,7 +39,12 @@ transformers.logging.set_verbosity_error()
 def parse_args(args):
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--model_config", type=str, required=True)
+    parser.add_argument("--model_config", type=str, default=None)
+    parser.add_argument("--model_name_or_path", type=str, default=None,
+                        help="HF model (e.g. Qwen/Qwen2.5-0.5B). Uses its config + tokenizer; see --from_scratch.")
+    parser.add_argument("--from_scratch", default=False, action=argparse.BooleanOptionalAction,
+                        help="With --model_name_or_path: random init from the config instead of pretrained weights.")
+    parser.add_argument("--tokenizer", type=str, default=None)
     parser.add_argument("--use_hf_model", default=False, action="store_true")
     parser.add_argument("--batch_size", type=int, required=True)
     parser.add_argument("--eval_batch_size", type=int, default=None)
@@ -53,6 +58,15 @@ def parse_args(args):
     parser.add_argument("--min_lr_ratio", type=float, default=0.1)
     parser.add_argument("--activation_checkpointing", default=False, action="store_true")
     parser.add_argument("--eval_every", type=int, default=5_000)
+    parser.add_argument("--eval_every_tokens", type=training_utils.max_train_tokens_to_number, default=None,
+                        help="Eval every N train tokens (overrides eval_every; keeps evals aligned across batch sizes).")
+    parser.add_argument("--eval_tokens", type=training_utils.max_train_tokens_to_number, default=10_000_000,
+                        help="Number of non-pad validation tokens per evaluation.")
+    parser.add_argument("--eval_at_start", default=False, action=argparse.BooleanOptionalAction)
+    parser.add_argument("--metrics_file", type=str, default=None,
+                        help="JSONL with val loss vs tokens, s/step, peak memory, optimizer state size.")
+    parser.add_argument("--no_wandb", default=False, action="store_true")
+    parser.add_argument("--warmup_ratio", type=float, default=None, help="Overrides warmup_steps.")
     parser.add_argument("--num_training_steps", type=int, default=10_000,
                         help="Number of **update steps** to train for. "
                              "Notice that gradient accumulation is taken into account.")
@@ -92,6 +106,13 @@ def parse_args(args):
     # Coord parameters
     parser.add_argument("--coord_choice", type=str, default="columns", choices=["columns", "rows", "randk"])
 
+    # Muon parameters (optimizer muon / frugal_muon)
+    parser.add_argument("--lmo", type=str, default="split", choices=["split", "shared"])
+    parser.add_argument("--muon_momentum", type=float, default=0.95)
+    parser.add_argument("--muon_scale", type=str, default="moonlight", choices=["moonlight", "keller", "none"])
+    parser.add_argument("--ns_steps", type=int, default=5)
+    parser.add_argument("--adamw_lr", type=float, default=None, help="lr for non-matrix params (default = --lr).")
+
     # Block parameters
     parser.add_argument("--block_order", type=str, default="random", choices=['random', 'ascending', 'descending', 'mirror'])
 
@@ -107,7 +128,8 @@ def parse_args(args):
     parser.add_argument("--beta1", type=float, default=0.9)
     parser.add_argument("--beta2", type=float, default=None)
     parser.add_argument("--eps", type=float, default=1e-8)
-    parser.add_argument("--nesterov", default=False, action=argparse.BooleanOptionalAction)
+    parser.add_argument("--nesterov", default=None, action=argparse.BooleanOptionalAction,
+                        help="Default: True for muon/frugal_muon, False otherwise.")
     parser.add_argument("--dampening", type=float, default=0)
     parser.add_argument("--sgd_sign_update", default=False, action=argparse.BooleanOptionalAction)
     
@@ -115,12 +137,17 @@ def parse_args(args):
     parser.add_argument("--single_gpu", default=False, action="store_true")
     
     args = parser.parse_args(args)
+    if args.nesterov is None:
+        args.nesterov = "muon" in args.optimizer.lower()
+    assert args.model_config or args.model_name_or_path, "pass --model_config or --model_name_or_path"
     args = args_utils.check_args_torchrun_main(args)
     return args
 
 @torch.no_grad()
 def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, device, batch_size):
     _time = time.time()
+    was_training = model.training
+    model.eval()
     val_data = datasets.load_dataset("allenai/c4", "en", split="validation", streaming=True)
 
     val_data = val_data.shuffle(seed=42)
@@ -136,7 +163,7 @@ def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, 
     )
     val_data_mapped.batch = lambda batch_size: training_utils.batch_fn(val_data_mapped, batch_size)
 
-    target_eval_tokens = 10_000_000
+    target_eval_tokens = args.eval_tokens
     evaluated_on_tokens = 0
     total_loss = torch.tensor(0.0).to(device)
     total_batches = 0
@@ -163,6 +190,8 @@ def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, 
     total_loss = sum([t.item() for t in gathered_losses]) / world_size
 
     stable_rank_dict = None
+    if was_training:
+        model.train()
 
     return total_loss, evaluated_on_tokens, stable_rank_dict
 
@@ -208,9 +237,19 @@ def main(args):
     logger.info("*" * 40)
 
     # model
-    model_config = AutoConfig.from_pretrained(args.model_config)
-    model = LlamaForCausalLM(model_config)
+    if args.model_name_or_path is not None:
+        if args.from_scratch:
+            model_config = AutoConfig.from_pretrained(args.model_config or args.model_name_or_path)
+            model = AutoModelForCausalLM.from_config(model_config, torch_dtype=torch.float32)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, torch_dtype=torch.float32)
+            model_config = model.config
+    else:
+        model_config = AutoConfig.from_pretrained(args.model_config)
+        model = LlamaForCausalLM(model_config)
 
+    if hasattr(model.config, "use_cache"):
+        model.config.use_cache = False
     if args.activation_checkpointing:
         model.gradient_checkpointing_enable()
     
@@ -275,7 +314,10 @@ def main(args):
 
     # it doesn't matter which tokenizer we use, because we train from scratch
     # T5 tokenizer was trained on C4 and we are also training on C4, so it's a good choice
-    tokenizer = AutoTokenizer.from_pretrained("t5-base", model_max_length=args.max_length)
+    tokenizer_name = args.tokenizer or args.model_name_or_path or "t5-base"
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, model_max_length=args.max_length)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     def preprocess_batched(batch):
         batch = tokenizer(
@@ -291,6 +333,8 @@ def main(args):
     dataloader = torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=args.workers)
 
     # initialize wandb
+    if args.no_wandb:
+        os.environ["WANDB_MODE"] = "disabled"
     if global_rank == 0:
         run = wandb.init(
             project=os.environ.get("WANDB_PROJECT", "frugal"),
@@ -339,6 +383,23 @@ def main(args):
     # creating optimizer
     optimizer = training_utils.get_optimizer(param_groups, args, model)
     print(optimizer)
+
+    def optimizer_state_gb():
+        if hasattr(optimizer, "state_bytes"):
+            return {k: v / 2**30 for k, v in optimizer.state_bytes().items()}
+        total = sum(v.numel() * v.element_size() for st in optimizer.state.values()
+                    for v in st.values() if torch.is_tensor(v))
+        return {"total": total / 2**30}
+
+    metrics_path = args.metrics_file or os.path.join(args.general_save_dir, args.save_dir, "metrics.jsonl")
+    step_times = []
+
+    def log_metrics(record):
+        if global_rank != 0:
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(metrics_path)), exist_ok=True)
+        with open(metrics_path, "a") as f:
+            f.write(json.dumps(record) + "\n")
 
     # creating scheduler
     scheduler = training_utils.get_scheduler(
@@ -399,6 +460,15 @@ def main(args):
                 continue
             grad_dicts = [{} for param in group["params"]]
 
+    if args.eval_at_start and update_step == 0:
+        total_loss, evaluated_on_tokens, _ = evaluate_model(
+            model, preprocess_batched, pad_idx, global_rank, world_size, device, args.eval_batch_size)
+        log_metrics({"update_step": 0, "tokens_seen": 0, "val_loss": total_loss, "val_tokens": evaluated_on_tokens})
+        logger.info(f"Eval loss at step 0: {total_loss}")
+
+    torch.cuda.reset_peak_memory_stats(device)
+    step_start_time = None
+
     # TRAINING LOOP
     while not stop_flag:
         for batch_idx, batch in enumerate(dataloader):
@@ -423,6 +493,9 @@ def main(args):
 
             global_step += 1
             local_step += 1
+            if step_start_time is None:
+                torch.cuda.synchronize(device)
+                step_start_time = time.time()
 
             batch = {k: v.to(device) for k, v in batch.items()}
             labels = batch["input_ids"].clone()
@@ -466,6 +539,10 @@ def main(args):
             scheduler.step()
             optimizer.zero_grad()
 
+            torch.cuda.synchronize(device)
+            step_times.append(time.time() - step_start_time)  # fwd+bwd (all micro-batches) + optimizer step
+            step_start_time = None
+
             update_step += 1
             update_time = time.time() - update_time
 
@@ -484,6 +561,20 @@ def main(args):
                         step=update_step,
                     )
                 logger.info(f"Eval loss at step {update_step}: {total_loss}")
+                recent = step_times[-args.eval_every:]
+                skip = 1 if len(step_times) > 1 else 0  # first step includes warm-up / SVD init
+                log_metrics({
+                    "update_step": update_step,
+                    "tokens_seen": tokens_seen,
+                    "val_loss": total_loss,
+                    "val_tokens": evaluated_on_tokens,
+                    "train_loss": loss.item(),
+                    "lr": optimizer.param_groups[0]["lr"],
+                    "s_per_step_recent": sum(recent) / max(1, len(recent)),
+                    "s_per_step_mean": sum(step_times[skip:]) / max(1, len(step_times) - skip),
+                    "peak_mem_gb": torch.cuda.max_memory_allocated(device) / 2**30,
+                    "state_gb": optimizer_state_gb(),
+                })
 
             # save checkpoint by save_every
             if local_step > args.gradient_accumulation and update_step % args.save_every == 0 and global_rank == 0:
@@ -539,6 +630,8 @@ def main(args):
                     "throughput_tokens": tokens_in_update / update_time,
                     "throughput_examples": args.total_batch_size / update_time,
                     "throughput_batches": batches_in_update / update_time,
+                    "s_per_step": step_times[-1],
+                    "peak_mem_gb": torch.cuda.max_memory_allocated(device) / 2**30,
                     
                     },
                     step=update_step,
@@ -567,6 +660,16 @@ def main(args):
                 step=update_step,
             )
             logger.info(f"Final eval loss: {total_loss}")
+        log_metrics({
+            "final": True,
+            "update_step": update_step,
+            "tokens_seen": tokens_seen,
+            "val_loss": total_loss,
+            "val_tokens": evaluated_on_tokens,
+            "s_per_step_mean": sum(step_times[1:]) / max(1, len(step_times) - 1),
+            "peak_mem_gb": torch.cuda.max_memory_allocated(device) / 2**30,
+            "state_gb": optimizer_state_gb(),
+        })
 
     current_model_directory = f"{os.path.join(args.general_save_dir, args.save_dir)}/"
     if global_rank == 0:

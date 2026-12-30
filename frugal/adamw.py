@@ -5,7 +5,11 @@ from typing import Callable, Iterable, Tuple, Dict
 import torch
 import torch.nn as nn
 from torch.optim import Optimizer
-from torch.optim.optimizer import _dispatch_sqrt
+try:
+    from torch.optim.optimizer import _dispatch_sqrt
+except ImportError:  # removed in newer torch
+    def _dispatch_sqrt(x):
+        return x.sqrt() if torch.is_tensor(x) else math.sqrt(x)
 
 from transformers.utils.versions import require_version
 

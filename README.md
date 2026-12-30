@@ -66,3 +66,10 @@ The main code for fine-tuning is in `run_glue.py` and is an adaptation of the `r
 ## Additional experiments
 
 Notebook `principal_angles.ipynb` can be used to reproduce Figure 2. `galore_re-projection.ipynb` contains code for Appendix C experiments (Figure 3).
+
+## FRUGAL-Muon (`--optimizer frugal_muon`)
+
+`frugal/muon.py`: state-full part = Muon with momentum in the GaLore subspace (SVD, `update_gap`, reset), state-free part = Muon without momentum on `R = G - PᵀPG`.
+`--lmo split`: `U = PᵀNS(M) + NS(R)`; `--lmo shared`: `U = NS(PᵀM + R)`. `density=1` is exactly Muon, `density=0` is Muon without momentum.
+Non-matrix params (embeddings, lm_head, norms, biases) use AdamW. Tests: `python -m pytest tests/test_frugal_muon.py`. Launch: `scripts/muon/qwen_frugal_muon.sh`.
+Metrics (val loss vs tokens, s/step, peak memory, optimizer state GB) go to `--metrics_file` (JSONL).

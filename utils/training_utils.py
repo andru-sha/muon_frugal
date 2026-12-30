@@ -14,7 +14,12 @@ from frugal import AdamW, GaloreAdamW, CoordAdamW, BlockAdamW
 from frugal import SGD, GaloreSGD, CoordSGD, BlockSGD
 from frugal import Lion, GaloreLion, CoordLion, BlockLion
 
-from badam import BlockOptimizer as BAdamBlockOptimizer
+from frugal import FrugalMuon
+
+try:
+    from badam import BlockOptimizer as BAdamBlockOptimizer
+except ImportError:  # badam only needed for --optimizer badam
+    BAdamBlockOptimizer = None
 
 def get_scheduler(
     optimizer,
@@ -374,6 +379,26 @@ def get_optimizer(param_groups, args, model=None):
             block_order=args.block_order,
             # lion specific
             lr=args.lr, momentum=args.beta1, dampening=args.dampening, weight_decay=args.weight_decay, nesterov=args.nesterov, sign_update=args.sgd_sign_update)
+    elif args.optimizer.lower() in ("frugal_muon", "muon"):
+        optimizer = FrugalMuon(
+            param_groups,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            momentum=args.muon_momentum,
+            nesterov=args.nesterov,
+            ns_steps=args.ns_steps,
+            scale_mode=args.muon_scale,
+            density=1.0 if args.optimizer.lower() == "muon" else args.density,
+            update_gap=args.update_gap,
+            reset_statistics=args.reset_statistics,
+            lmo=args.lmo,
+            proj_side=args.proj_side,
+            proj_type=args.proj_type,
+            inactive_lr_scale=args.inactive_lr_scale,
+            adamw_lr=args.adamw_lr,
+            adamw_betas=(args.beta1, args.beta2),
+            adamw_eps=args.eps,
+        )
     elif args.optimizer.lower() == "badam":
         original_optimizer = torch.optim.Adam(param_groups, betas=(args.beta1, args.beta2), lr=args.lr, weight_decay=args.weight_decay, eps=args.eps, foreach=False, fused=False)
         num_layers = len(model.model.layers)
