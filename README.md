@@ -76,4 +76,5 @@ Metrics (val loss vs tokens, s/step, peak memory, optimizer state GB) go to `--m
 
 ### Grid and report
 `python scripts/muon/run_grid.py --gpus 0,1,2,3 [--schedule cosine|constant|wsd]` runs p {0.05,0.1,0.25,0.5,1.0} × B {128,256,512,1024} × {split, shared} at equal tokens (default 2000 steps at B=512 = 262M tokens), skipping finished runs.
+`python scripts/muon/preflight.py` checks the server first (libs, GPU/NCCL, write access and disk, huggingface.co, model download, C4 streaming speed, a real forward/backward + FrugalMuon step); OK/WARN/FAIL per item.
 `python scripts/muon/collect.py --results_dir results --out_dir report` builds `report/report.md` with heatmaps (split, shared, split − shared), val-vs-tokens curves, memory vs quality and summary tables.
