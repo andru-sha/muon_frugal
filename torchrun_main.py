@@ -53,7 +53,9 @@ def parse_args(args):
     parser.add_argument("--max_length", type=int, default=256)
     parser.add_argument("--optimizer", type=str, default="Adam")
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--scheduler", type=str, default="cosine", choices=["linear", "constant", "cosine", "cosine_restarts"])
+    parser.add_argument("--scheduler", type=str, default="cosine", choices=["linear", "constant", "cosine", "cosine_restarts", "wsd"])
+    parser.add_argument("--decay_ratio", type=float, default=0.2,
+                        help="wsd: fraction of steps for the final linear decay to min_lr_ratio")
     parser.add_argument("--scheduler_cycle_length", type=int, default=None)
     parser.add_argument("--min_lr_ratio", type=float, default=0.1)
     parser.add_argument("--activation_checkpointing", default=False, action="store_true")
@@ -74,6 +76,8 @@ def parse_args(args):
                         help="Number of tokens to train on. Overwrites num_training_steps. "
                              "You can use M and B suffixes, e.g. 100M or 1B.")
     parser.add_argument("--save_every", type=int, default=10_000)
+    parser.add_argument("--save_final", default=True, action=argparse.BooleanOptionalAction,
+                        help="save model + optimizer at the end (≈2 GB model + state per run for Qwen2.5-0.5B)")
     parser.add_argument("--general_save_dir", type=str, default="checkpoints")
     parser.add_argument("--save_dir", type=str, default=None)
     parser.add_argument("--save_dir_prefix", type=str, default=None)
@@ -393,6 +397,20 @@ def main(args):
 
     metrics_path = args.metrics_file or os.path.join(args.general_save_dir, args.save_dir, "metrics.jsonl")
     step_times = []
+    if global_rank == 0 and not resume_from_checkpoint and os.path.exists(metrics_path):
+        os.remove(metrics_path)  # fresh run: do not append to a stale log
+
+    def log_config():
+        log_metrics({"config": {
+            "optimizer": args.optimizer, "lmo": getattr(args, "lmo", None),
+            "density": 1.0 if args.optimizer == "muon" else args.density,
+            "total_batch_size": args.total_batch_size, "max_length": args.max_length, "lr": args.lr,
+            "scheduler": args.scheduler, "warmup_steps": args.warmup_steps, "decay_ratio": args.decay_ratio,
+            "update_gap": args.update_gap, "muon_scale": getattr(args, "muon_scale", None),
+            "num_training_steps": args.num_training_steps, "seed": args.seed,
+            "model": args.model_name_or_path or args.model_config, "name": args.wandb_name,
+            "world_size": world_size,
+        }})
 
     def log_metrics(record):
         if global_rank != 0:
@@ -400,6 +418,8 @@ def main(args):
         os.makedirs(os.path.dirname(os.path.abspath(metrics_path)), exist_ok=True)
         with open(metrics_path, "a") as f:
             f.write(json.dumps(record) + "\n")
+
+    log_config()
 
     # creating scheduler
     scheduler = training_utils.get_scheduler(
@@ -409,6 +429,7 @@ def main(args):
         warmup_steps=args.warmup_steps,
         min_lr_ratio=args.min_lr_ratio,
         cycle_length=args.scheduler_cycle_length,
+        decay_ratio=args.decay_ratio,
     )
 
     if not args.single_gpu:
@@ -672,7 +693,7 @@ def main(args):
         })
 
     current_model_directory = f"{os.path.join(args.general_save_dir, args.save_dir)}/"
-    if global_rank == 0:
+    if global_rank == 0 and args.save_final:
         logger.info(f"Saving model and optimizer to {current_model_directory}, update step {update_step}")
         os.makedirs(os.path.join(args.general_save_dir, args.save_dir), exist_ok=True)
         if args.single_gpu:

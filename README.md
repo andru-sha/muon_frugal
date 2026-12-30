@@ -73,3 +73,7 @@ Notebook `principal_angles.ipynb` can be used to reproduce Figure 2. `galore_re-
 `--lmo split`: `U = PᵀNS(M) + NS(R)`; `--lmo shared`: `U = NS(PᵀM + R)`. `density=1` is exactly Muon, `density=0` is Muon without momentum.
 Non-matrix params (embeddings, lm_head, norms, biases) use AdamW. Tests: `python -m pytest tests/test_frugal_muon.py`. Launch: `scripts/muon/qwen_frugal_muon.sh`.
 Metrics (val loss vs tokens, s/step, peak memory, optimizer state GB) go to `--metrics_file` (JSONL).
+
+### Grid and report
+`python scripts/muon/run_grid.py --gpus 0,1,2,3 [--schedule cosine|constant|wsd]` runs p {0.05,0.1,0.25,0.5,1.0} × B {128,256,512,1024} × {split, shared} at equal tokens (default 2000 steps at B=512 = 262M tokens), skipping finished runs.
+`python scripts/muon/collect.py --results_dir results --out_dir report` builds `report/report.md` with heatmaps (split, shared, split − shared), val-vs-tokens curves, memory vs quality and summary tables.

@@ -30,6 +30,7 @@ def get_scheduler(
     min_lr_ratio,
     cycle_length=None,
     restart_warmup_steps=None,
+    decay_ratio=0.2,
     adjust_step=0,
     last_epoch=-1,
 ):
@@ -49,6 +50,10 @@ def get_scheduler(
             num_warmup_steps=warmup_steps,
             last_epoch=last_epoch,
         )
+    if scheduler_type == "wsd":
+        return LambdaLR(optimizer, partial(_wsd_lambda, num_warmup_steps=warmup_steps,
+                                           num_training_steps=num_training_steps,
+                                           decay_ratio=decay_ratio, min_lr_ratio=min_lr_ratio), last_epoch)
     if scheduler_type == "cosine":
         return get_cyclical_cosine_schedule_with_min_lr(
             optimizer,
@@ -72,6 +77,17 @@ def get_scheduler(
         )
 
     raise NotImplementedError(f"Scheduler {scheduler_type} is not implemented")
+
+
+def _wsd_lambda(current_step, *, num_warmup_steps, num_training_steps, decay_ratio, min_lr_ratio):
+    """Warmup-Stable-Decay: linear warmup, constant, then linear decay to min_lr_ratio over the last decay_ratio."""
+    if current_step < num_warmup_steps:
+        return float(current_step) / float(max(1, num_warmup_steps))
+    decay_start = int(num_training_steps * (1 - decay_ratio))
+    if current_step < decay_start:
+        return 1.0
+    prog = min(1.0, (current_step - decay_start) / max(1, num_training_steps - decay_start))
+    return 1.0 - (1.0 - min_lr_ratio) * prog
 
 
 def get_cyclical_cosine_schedule_with_min_lr(optimizer, num_warmup_steps, num_training_steps, cycle_length, min_lr_ratio=0.1, last_epoch=-1):
