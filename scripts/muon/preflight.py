@@ -143,18 +143,19 @@ def check_device_order():
         p = torch.cuda.get_device_properties(i)
         bus = getattr(p, "pci_bus_id", None)
         if bus is None:
-            report("GPU numbering vs nvidia-smi", "WARN", f"torch too old to report PCI ids; CUDA_DEVICE_ORDER={order}")
+            report("GPU numbering vs nvidia-smi", "WARN" if len(smi) == torch.cuda.device_count() else "FAIL",
+                   f"torch sees {torch.cuda.device_count()} GPU(s), nvidia-smi lists {len(smi)}; torch gives no PCI ids. "
+                   "Pick GPUs by torch index: python scripts/muon/gpu_free.py")
             return
         torch_bus = f"{getattr(p, 'pci_domain_id', 0):08x}:{bus:02x}:{getattr(p, 'pci_device_id', 0):02x}"
         if i in smi and not smi[i].startswith(torch_bus):
             mism.append(f"torch {i}={torch_bus} vs nvidia-smi {i}={smi[i]}")
     if mism:
         report("GPU numbering vs nvidia-smi", "FAIL", f"CUDA_DEVICE_ORDER={order}: " + "; ".join(mism) +
-               " -> export CUDA_DEVICE_ORDER=PCI_BUS_ID (wait_and_run.sh / run_grid.py set it)")
+               " -> GPU choice uses torch indices (scripts/muon/gpu_free.py), not nvidia-smi")
     else:
-        report("GPU numbering vs nvidia-smi", "OK" if order == "PCI_BUS_ID" else "WARN",
-               f"torch order matches nvidia-smi (CUDA_DEVICE_ORDER={order})" +
-               ("" if order == "PCI_BUS_ID" else "; set CUDA_DEVICE_ORDER=PCI_BUS_ID to be safe"))
+        report("GPU numbering vs nvidia-smi", "OK",
+               f"torch order matches nvidia-smi (CUDA_DEVICE_ORDER={order})")
 
 
 @check("NCCL / torchrun")

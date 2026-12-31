@@ -50,6 +50,10 @@ def parse():
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids as in nvidia-smi; one run per GPU at a time")
     ap.add_argument("--need_mb", type=int, default=0,
                     help="before each run wait until the GPU has at least this much free memory (0 = no check)")
+    ap.add_argument("--oom_retries", type=int, default=100,
+                    help="a run that dies with CUDA OOM is re-queued (wait for memory, retry) this many times "
+                         "before it counts as failed")
+    ap.add_argument("--oom_wait_s", type=int, default=60)
     ap.add_argument("--results_dir", default="results")
     ap.add_argument("--wandb", action="store_true", help="log every run to Weights & Biases")
     ap.add_argument("--wandb_project", default="frugal-muon")
@@ -117,11 +121,12 @@ def command(a, r):
 
 
 def gpu_free_mb(gpu):
-    """Free memory of a GPU by its nvidia-smi index (None if nvidia-smi is unavailable)."""
+    """Free memory (MB) of a GPU by its torch index, via torch.cuda.mem_get_info in a short subprocess.
+    (nvidia-smi is not used: it can list GPUs that CUDA in this environment cannot use.)"""
     try:
-        out = subprocess.run(["nvidia-smi", "-i", str(gpu), "--query-gpu=memory.free",
-                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30)
-        return int(out.stdout.strip().splitlines()[0])
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "muon", "gpu_free.py"), "--gpu", str(gpu)],
+                             capture_output=True, text=True, timeout=120)
+        return int(out.stdout.split()[1])
     except Exception:
         return None
 
@@ -135,6 +140,15 @@ def wait_for_memory(gpu, need_mb, poll_s=60):
             return
         print(f"[wait] gpu {gpu}: {free} MB free < {need_mb} MB, re-check in {poll_s}s", flush=True)
         time.sleep(poll_s)
+
+
+def is_oom(log_path):
+    try:
+        with open(log_path, errors="ignore") as f:
+            txt = f.read()
+        return "OutOfMemoryError" in txt or "CUDA out of memory" in txt
+    except OSError:
+        return False
 
 
 def is_done(path):
@@ -159,15 +173,15 @@ def main():
         return
 
     gpus = a.gpus.split(",")
-    free, active, failed = list(gpus), {}, []
+    free, active, failed, ooms = list(gpus), {}, [], {}
     queue = list(todo)
     while queue or active:
         while queue and free:
             r, gpu = queue.pop(0), free.pop(0)
             wait_for_memory(gpu, a.need_mb)
             log = open(os.path.join(a.results_dir, "logs", r["name"] + ".log"), "w")
-            # PCI_BUS_ID: CUDA_VISIBLE_DEVICES then refers to the same GPU index as nvidia-smi
-            env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=gpu)
+            # gpu = torch index in this environment (same CUDA_DEVICE_ORDER is inherited by the child)
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
             proc = subprocess.Popen(command(a, r), stdout=log, stderr=subprocess.STDOUT, env=env)
             active[proc] = (r, gpu, log, time.time())
             print(f"[start] gpu {gpu}: {r['name']}", flush=True)
@@ -177,6 +191,16 @@ def main():
             log.close()
             free.append(gpu)
             status = "ok" if proc.returncode == 0 else f"FAILED (code {proc.returncode})"
+            if proc.returncode != 0 and is_oom(os.path.join(a.results_dir, "logs", r["name"] + ".log")):
+                ooms[r["name"]] = ooms.get(r["name"], 0) + 1
+                if ooms[r["name"]] <= a.oom_retries:
+                    print(f"[oom] {r['name']} ran out of GPU memory on gpu {gpu} (other jobs?), re-queued "
+                          f"({ooms[r['name']]}/{a.oom_retries}), waiting {a.oom_wait_s}s", flush=True)
+                    os.replace(os.path.join(a.results_dir, "logs", r["name"] + ".log"),
+                               os.path.join(a.results_dir, "logs", r["name"] + f".oom{ooms[r['name']]}.log"))
+                    queue.insert(0, r)
+                    time.sleep(a.oom_wait_s)
+                    continue
             if proc.returncode != 0:
                 failed.append(r["name"])
             print(f"[{status}] {r['name']} in {(time.time() - t0) / 60:.1f} min, "
