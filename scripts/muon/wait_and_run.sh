@@ -8,11 +8,13 @@
 #
 # GPU choice: torch.cuda.mem_get_info via scripts/muon/gpu_free.py (nvidia-smi can show GPUs CUDA cannot use).
 # A run that dies with CUDA OOM is re-queued by run_grid.py (no retry used up).
-# Env: NEED_MB (80000)  CONDA_ENV (frugal)  POLL_S (60)  RETRY_S (60)  MAX_RETRIES (20)
+# Each run grabs RESERVE_GB of GPU memory as its very first step (kept in the PyTorch cache) so nobody takes it.
+# Env: RESERVE_GB (75)  NEED_MB (80000)  CONDA_ENV (frugal)  POLL_S (60)  RETRY_S (60)  MAX_RETRIES (20)
 #      WANDB_ARGS ("--wandb --wandb_offline"; set to "" to disable wandb)
 # Upload offline wandb runs later from a machine with access:  wandb sync wandb/offline-run-*
 set -u
 NEED_MB=${NEED_MB:-80000}
+RESERVE_GB=${RESERVE_GB:-75}
 CONDA_ENV=${CONDA_ENV:-frugal}
 POLL_S=${POLL_S:-60}
 RETRY_S=${RETRY_S:-60}
@@ -43,7 +45,7 @@ while true; do
     fi
     echo "[$(ts)] GPU $GPU has enough memory, starting run_grid.py (attempt $((tries + 1)))"
     # shellcheck disable=SC2086
-    python scripts/muon/run_grid.py --gpus "$GPU" --need_mb "$NEED_MB" $WANDB_ARGS "$@"
+    python scripts/muon/run_grid.py --gpus "$GPU" --need_mb "$NEED_MB" --reserve_gpu_gb "$RESERVE_GB" $WANDB_ARGS "$@"
     code=$?
     if [ $code -eq 0 ]; then
         echo "[$(ts)] grid finished"

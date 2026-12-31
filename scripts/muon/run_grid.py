@@ -50,6 +50,8 @@ def parse():
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids as in nvidia-smi; one run per GPU at a time")
     ap.add_argument("--need_mb", type=int, default=0,
                     help="before each run wait until the GPU has at least this much free memory (0 = no check)")
+    ap.add_argument("--reserve_gpu_gb", type=float, default=75.0,
+                    help="each run grabs this much GPU memory at startup so nobody takes it (peak ~68 GB); 0 = off")
     ap.add_argument("--oom_retries", type=int, default=100,
                     help="a run that dies with CUDA OOM is re-queued (wait for memory, retry) this many times "
                          "before it counts as failed")
@@ -104,6 +106,7 @@ def command(a, r):
         "--save_dir_prefix", "muon_grid", "--wandb_name_prefix", r["name"],
         "--metrics_file", os.path.join(a.results_dir, r["name"] + ".jsonl"),
         "--seed", str(r["seed"]), "--dtype", "fp32", "--amp", "--single_gpu",
+        "--reserve_gpu_gb", str(a.reserve_gpu_gb),
     ]
     if not a.wandb:
         cmd.append("--no_wandb")
@@ -182,6 +185,8 @@ def main():
             log = open(os.path.join(a.results_dir, "logs", r["name"] + ".log"), "w")
             # gpu = torch index in this environment (same CUDA_DEVICE_ORDER is inherited by the child)
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
+            if "expandable_segments" in env.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+                env.pop("PYTORCH_CUDA_ALLOC_CONF")  # would let the memory reserve go back to the driver
             proc = subprocess.Popen(command(a, r), stdout=log, stderr=subprocess.STDOUT, env=env)
             active[proc] = (r, gpu, log, time.time())
             print(f"[start] gpu {gpu}: {r['name']}", flush=True)

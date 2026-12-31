@@ -1,11 +1,44 @@
 import os
+import sys
 import time
 import json
 import random
 import argparse
-import numpy as np
 
 import torch
+
+
+def _reserve_gpu_memory_early():
+    """Grab --reserve_gpu_gb of GPU memory right at startup (before slow imports, model and data loading):
+    allocate one big tensor and free it. The memory stays in PyTorch's caching allocator, so other
+    processes cannot take it, and our own later allocations are served from it (large blocks are split).
+    Raises CUDA OOM if not enough memory is free (run_grid.py then re-queues the run)."""
+    gb = 0.0
+    argv = sys.argv[1:]
+    for i, x in enumerate(argv):
+        if x == "--reserve_gpu_gb" and i + 1 < len(argv):
+            gb = float(argv[i + 1])
+        elif x.startswith("--reserve_gpu_gb="):
+            gb = float(x.split("=", 1)[1])
+    if gb <= 0 or not torch.cuda.is_available():
+        return 0.0
+    if "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+        print("WARNING: expandable_segments is on, the reserved memory may be returned to the driver", flush=True)
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+    t0 = time.time()
+    x = torch.empty(int(gb * 2**30), dtype=torch.uint8, device="cuda")
+    del x
+    print(f"reserved {gb:.0f} GB of GPU memory in the PyTorch cache "
+          f"({torch.cuda.memory_reserved() / 2**30:.1f} GB reserved, {time.time() - t0:.1f}s)", flush=True)
+    return gb
+
+
+if __name__ == "__main__":
+    _RESERVED_GB = _reserve_gpu_memory_early()
+else:
+    _RESERVED_GB = 0.0
+
+import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.data
@@ -68,6 +101,8 @@ def parse_args(args):
     parser.add_argument("--metrics_file", type=str, default=None,
                         help="JSONL with val loss vs tokens, s/step, peak memory, optimizer state size.")
     parser.add_argument("--no_wandb", default=False, action="store_true")
+    parser.add_argument("--reserve_gpu_gb", type=float, default=0.0,
+                        help="grab this much GPU memory at startup and keep it in the PyTorch cache (0 = off)")
     parser.add_argument("--wandb_project", type=str, default=None, help="default: $WANDB_PROJECT or 'frugal'")
     parser.add_argument("--wandb_entity", type=str, default=None, help="team / user; default: your wandb default")
     parser.add_argument("--wandb_group", type=str, default=None, help="group runs in the UI, e.g. the grid name")
@@ -599,7 +634,8 @@ def main(args):
                 total_loss, evaluated_on_tokens, stable_rank_dict = evaluate_model(
                     model, preprocess_batched, pad_idx, global_rank, world_size, device, args.eval_batch_size
                 )
-                torch.cuda.empty_cache()
+                if not _RESERVED_GB:
+                    torch.cuda.empty_cache()  # would hand the reserved memory back to other processes
                 logger.info(f"Eval loss at step {update_step}: {total_loss}")
                 recent = step_times[-args.eval_every:]
                 skip = 1 if len(step_times) > 1 else 0  # first step includes warm-up / SVD init
