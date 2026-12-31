@@ -116,10 +116,45 @@ def check_gpu():
     status = "OK" if torch.cuda.is_bf16_supported() else "WARN"
     report("GPU / CUDA", status, f"{n} GPU(s), CUDA {torch.version.cuda}, bf16 "
            f"{'yes' if torch.cuda.is_bf16_supported() else 'NO'}, bf16 matmul ~{tflops:.0f} TFLOPS | " + " | ".join(parts))
+    check_device_order()
     busy = [i for i in range(n) if torch.cuda.mem_get_info(i)[0] < 0.8 * torch.cuda.mem_get_info(i)[1]]
     if busy:
         report("GPU occupancy", "WARN", f"GPUs {busy} have >20% memory used by other processes (nvidia-smi)")
     return True
+
+
+def check_device_order():
+    """torch device i must be nvidia-smi GPU i, otherwise --gpus / NEED_MB pick the wrong card."""
+    import torch
+    order = os.environ.get("CUDA_DEVICE_ORDER", "FASTEST_FIRST (default)")
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=30).stdout.strip().splitlines()
+        smi = {int(l.split(",")[0]): l.split(",")[1].strip().lower() for l in out}
+    except Exception as ex:
+        report("GPU numbering vs nvidia-smi", "WARN", f"cannot run nvidia-smi: {ex}")
+        return
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible:
+        report("GPU numbering vs nvidia-smi", "WARN", f"CUDA_VISIBLE_DEVICES={visible} is set; unset it to compare")
+        return
+    mism = []
+    for i in range(torch.cuda.device_count()):
+        p = torch.cuda.get_device_properties(i)
+        bus = getattr(p, "pci_bus_id", None)
+        if bus is None:
+            report("GPU numbering vs nvidia-smi", "WARN", f"torch too old to report PCI ids; CUDA_DEVICE_ORDER={order}")
+            return
+        torch_bus = f"{getattr(p, 'pci_domain_id', 0):08x}:{bus:02x}:{getattr(p, 'pci_device_id', 0):02x}"
+        if i in smi and not smi[i].startswith(torch_bus):
+            mism.append(f"torch {i}={torch_bus} vs nvidia-smi {i}={smi[i]}")
+    if mism:
+        report("GPU numbering vs nvidia-smi", "FAIL", f"CUDA_DEVICE_ORDER={order}: " + "; ".join(mism) +
+               " -> export CUDA_DEVICE_ORDER=PCI_BUS_ID (wait_and_run.sh / run_grid.py set it)")
+    else:
+        report("GPU numbering vs nvidia-smi", "OK" if order == "PCI_BUS_ID" else "WARN",
+               f"torch order matches nvidia-smi (CUDA_DEVICE_ORDER={order})" +
+               ("" if order == "PCI_BUS_ID" else "; set CUDA_DEVICE_ORDER=PCI_BUS_ID to be safe"))
 
 
 @check("NCCL / torchrun")

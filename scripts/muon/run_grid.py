@@ -47,7 +47,9 @@ def parse():
     ap.add_argument("--muon_scale", default="moonlight")
     ap.add_argument("--model", default="Qwen/Qwen2.5-0.5B")
     ap.add_argument("--micro_batch_size", type=int, default=128, help="per-GPU sequences per forward")
-    ap.add_argument("--gpus", default="0", help="comma-separated GPU ids; one run per GPU at a time")
+    ap.add_argument("--gpus", default="0", help="comma-separated GPU ids as in nvidia-smi; one run per GPU at a time")
+    ap.add_argument("--need_mb", type=int, default=0,
+                    help="before each run wait until the GPU has at least this much free memory (0 = no check)")
     ap.add_argument("--results_dir", default="results")
     ap.add_argument("--wandb", action="store_true", help="log every run to Weights & Biases")
     ap.add_argument("--wandb_project", default="frugal-muon")
@@ -114,6 +116,27 @@ def command(a, r):
     return cmd
 
 
+def gpu_free_mb(gpu):
+    """Free memory of a GPU by its nvidia-smi index (None if nvidia-smi is unavailable)."""
+    try:
+        out = subprocess.run(["nvidia-smi", "-i", str(gpu), "--query-gpu=memory.free",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=30)
+        return int(out.stdout.strip().splitlines()[0])
+    except Exception:
+        return None
+
+
+def wait_for_memory(gpu, need_mb, poll_s=60):
+    if need_mb <= 0:
+        return
+    while True:
+        free = gpu_free_mb(gpu)
+        if free is None or free >= need_mb:
+            return
+        print(f"[wait] gpu {gpu}: {free} MB free < {need_mb} MB, re-check in {poll_s}s", flush=True)
+        time.sleep(poll_s)
+
+
 def is_done(path):
     if not os.path.exists(path):
         return False
@@ -141,8 +164,10 @@ def main():
     while queue or active:
         while queue and free:
             r, gpu = queue.pop(0), free.pop(0)
+            wait_for_memory(gpu, a.need_mb)
             log = open(os.path.join(a.results_dir, "logs", r["name"] + ".log"), "w")
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
+            # PCI_BUS_ID: CUDA_VISIBLE_DEVICES then refers to the same GPU index as nvidia-smi
+            env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=gpu)
             proc = subprocess.Popen(command(a, r), stdout=log, stderr=subprocess.STDOUT, env=env)
             active[proc] = (r, gpu, log, time.time())
             print(f"[start] gpu {gpu}: {r['name']}", flush=True)

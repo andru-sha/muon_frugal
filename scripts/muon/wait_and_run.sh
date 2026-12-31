@@ -22,7 +22,8 @@ if [ -f ~/miniconda3/etc/profile.d/conda.sh ]; then
     source ~/miniconda3/etc/profile.d/conda.sh
     conda activate "$CONDA_ENV" || { echo "cannot activate conda env $CONDA_ENV"; exit 1; }
 fi
-unset CUDA_VISIBLE_DEVICES   # GPU ids as in nvidia-smi
+unset CUDA_VISIBLE_DEVICES          # GPU ids as in nvidia-smi
+export CUDA_DEVICE_ORDER=PCI_BUS_ID   # make CUDA/torch numbering match nvidia-smi (default is FASTEST_FIRST)
 
 ts() { date '+%F %T'; }
 
@@ -42,7 +43,7 @@ while true; do
     fi
     echo "[$(ts)] GPU $GPU has enough memory, starting run_grid.py (attempt $((tries + 1)))"
     # shellcheck disable=SC2086
-    python scripts/muon/run_grid.py --gpus "$GPU" $WANDB_ARGS "$@"
+    python scripts/muon/run_grid.py --gpus "$GPU" --need_mb "$NEED_MB" $WANDB_ARGS "$@"
     code=$?
     if [ $code -eq 0 ]; then
         echo "[$(ts)] grid finished"
