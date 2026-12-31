@@ -60,7 +60,10 @@ def human(nbytes):
 def check_libs():
     need = {"torch": "2.1", "transformers": "4.37", "datasets": "2.14", "numpy": None, "pandas": None,
             "matplotlib": None, "loguru": None, "safetensors": None, "tqdm": None, "wandb": None}
-    from packaging.version import Version
+    try:
+        from packaging.version import Version
+    except ImportError:
+        Version = lambda v: tuple(int(x) for x in v.split(".")[:2] if x.isdigit())
     bad, vers = [], []
     for mod, minv in need.items():
         try:
@@ -72,11 +75,15 @@ def check_libs():
         except ImportError:
             bad.append(f"{mod} missing")
     detail = f"python {sys.version.split()[0]}; " + ", ".join(vers)
+    if not bad:
+        try:
+            from transformers import Qwen2ForCausalLM  # noqa: F401  (Qwen2 support)
+        except ImportError:
+            bad.append("transformers has no Qwen2 (upgrade transformers)")
     if bad:
         report("python / libraries", "FAIL", "; ".join(bad) + " | " + detail)
     else:
         report("python / libraries", "OK", detail)
-    from transformers import Qwen2ForCausalLM  # noqa: F401  (Qwen2 support)
 
 
 @check("project code imports")
