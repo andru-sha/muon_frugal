@@ -256,6 +256,24 @@ def check_train_step(model, micro_bs, seq_len, vocab):
     report("forward/backward + FrugalMuon step", "OK", f"micro batch {micro_bs}x{seq_len} | " + " | ".join(lines))
 
 
+@check("wandb login")
+def check_wandb():
+    import wandb
+    key = os.environ.get("WANDB_API_KEY")
+    if not key:
+        try:
+            key = wandb.Api(timeout=20).api_key
+        except Exception:
+            key = None
+    if not key:
+        report("wandb login", "WARN", "not logged in: run `wandb login` (key from https://wandb.ai/authorize) "
+               "or export WANDB_API_KEY; only needed with run_grid.py --wandb")
+        return
+    user = wandb.Api(timeout=20).viewer
+    name = getattr(user, "username", None) or getattr(user, "entity", None) or "?"
+    report("wandb login", "OK", f"logged in as {name}, default entity {getattr(user, 'entity', '?')}")
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
@@ -278,6 +296,7 @@ def main():
     check_dir("write: results dir", a.results_dir, need_gb=5)
     check_dir("write: checkpoints dir", os.path.join(ROOT, "checkpoints"), need_gb=5)
     check_network()
+    check_wandb()
 
     tok = model = None
     if a.skip_model:

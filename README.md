@@ -78,3 +78,10 @@ Metrics (val loss vs tokens, s/step, peak memory, optimizer state GB) go to `--m
 `python scripts/muon/run_grid.py --gpus 0,1,2,3 [--schedule cosine|constant|wsd]` runs p {0.05,0.1,0.25,0.5,1.0} × B {128,256,512,1024} × {split, shared} at equal tokens (default 2000 steps at B=512 = 262M tokens), skipping finished runs.
 `python scripts/muon/preflight.py` checks the server first (libs, GPU/NCCL, write access and disk, huggingface.co, model download, C4 streaming speed, a real forward/backward + FrugalMuon step); OK/WARN/FAIL per item.
 `python scripts/muon/collect.py --results_dir results --out_dir report` builds `report/report.md` with heatmaps (split, shared, split − shared), val-vs-tokens curves, memory vs quality and summary tables.
+
+### Weights & Biases
+Once per server user: `pip install wandb && wandb login` (key from https://wandb.ai/authorize; stored in `~/.netrc`, so tmux sessions pick it up), or `export WANDB_API_KEY=...`.
+Grid: `python scripts/muon/run_grid.py --gpus 0,1,2,3 --wandb --wandb_project frugal-muon [--wandb_entity TEAM] [--wandb_offline]`.
+Runs are named like `split-p0.25-B512-lr3e-05-cosine-s0`, grouped as `grid-<schedule>`, tagged with lmo / p / B / lr / schedule / seed; config has `lmo`, `density`, `total_batch_size`.
+Metrics: `val/loss`, `train/loss`, `train/lr`, `perf/s_per_step`, `perf/tokens_per_s`, `mem/peak_gb`, `mem/state_*_gb`, all plotted against `tokens_seen`; `final_val_loss` in the run summary.
+Offline: runs go to `./wandb/offline-run-*`, upload with `wandb sync wandb/offline-run-*`.

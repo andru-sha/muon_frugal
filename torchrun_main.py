@@ -68,6 +68,12 @@ def parse_args(args):
     parser.add_argument("--metrics_file", type=str, default=None,
                         help="JSONL with val loss vs tokens, s/step, peak memory, optimizer state size.")
     parser.add_argument("--no_wandb", default=False, action="store_true")
+    parser.add_argument("--wandb_project", type=str, default=None, help="default: $WANDB_PROJECT or 'frugal'")
+    parser.add_argument("--wandb_entity", type=str, default=None, help="team / user; default: your wandb default")
+    parser.add_argument("--wandb_group", type=str, default=None, help="group runs in the UI, e.g. the grid name")
+    parser.add_argument("--wandb_run_name", type=str, default=None, help="short run name (overrides the long auto name)")
+    parser.add_argument("--wandb_offline", default=False, action="store_true",
+                        help="log locally to ./wandb, upload later with `wandb sync wandb/offline-run-*`")
     parser.add_argument("--warmup_ratio", type=float, default=None, help="Overrides warmup_steps.")
     parser.add_argument("--num_training_steps", type=int, default=10_000,
                         help="Number of **update steps** to train for. "
@@ -339,14 +345,22 @@ def main(args):
     # initialize wandb
     if args.no_wandb:
         os.environ["WANDB_MODE"] = "disabled"
+    elif args.wandb_offline:
+        os.environ["WANDB_MODE"] = "offline"
     if global_rank == 0:
         run = wandb.init(
-            project=os.environ.get("WANDB_PROJECT", "frugal"),
-            name=args.wandb_name,
-            tags=args.wandb_tags,
+            project=args.wandb_project or os.environ.get("WANDB_PROJECT", "frugal"),
+            entity=args.wandb_entity,
+            group=args.wandb_group,
+            name=args.wandb_run_name or args.wandb_name,
+            tags=list(args.wandb_tags) + (args.tags or []),
             id=wandb_id,
             resume=wandb_resume,
         )
+        # val / memory charts against tokens (equal-token comparison across batch sizes)
+        wandb.define_metric("tokens_seen")
+        for key in ("val/*", "train/*", "perf/*", "mem/*"):
+            wandb.define_metric(key, step_metric="tokens_seen")
 
     # model dtype
     model = model.to(device=device, dtype=args.dtype)
@@ -415,6 +429,18 @@ def main(args):
     def log_metrics(record):
         if global_rank != 0:
             return
+        if "val_loss" in record:  # mirror every eval record (incl. step 0 and final) to wandb
+            st = record.get("state_gb") or {}
+            w = {"tokens_seen": record.get("tokens_seen", 0), "val/loss": record["val_loss"]}
+            for k_src, k_dst in (("s_per_step_mean", "perf/s_per_step_mean"), ("s_per_step_recent", "perf/s_per_step_recent"),
+                                 ("peak_mem_gb", "mem/peak_gb")):
+                if record.get(k_src) is not None:
+                    w[k_dst] = record[k_src]
+            for k, v in st.items():
+                w[f"mem/state_{k}_gb"] = v
+            wandb.log(w, step=record.get("update_step", 0))
+            if record.get("final"):
+                wandb.run.summary.update({"final_val_loss": record["val_loss"], **{f"final_{k}": v for k, v in w.items()}})
         os.makedirs(os.path.dirname(os.path.abspath(metrics_path)), exist_ok=True)
         with open(metrics_path, "a") as f:
             f.write(json.dumps(record) + "\n")
@@ -574,13 +600,6 @@ def main(args):
                     model, preprocess_batched, pad_idx, global_rank, world_size, device, args.eval_batch_size
                 )
                 torch.cuda.empty_cache()
-                if global_rank == 0:
-                    wandb.log({
-                        "final_eval_loss": total_loss,
-                        "final_eval_tokens": evaluated_on_tokens,
-                        },
-                        step=update_step,
-                    )
                 logger.info(f"Eval loss at step {update_step}: {total_loss}")
                 recent = step_times[-args.eval_every:]
                 skip = 1 if len(step_times) > 1 else 0  # first step includes warm-up / SVD init
@@ -645,15 +664,12 @@ def main(args):
             
             if global_rank == 0:
                 wandb.log({
-                    "loss": loss.item(),
-                    "lr": lr,
                     "tokens_seen": tokens_seen,
-                    "throughput_tokens": tokens_in_update / update_time,
-                    "throughput_examples": args.total_batch_size / update_time,
-                    "throughput_batches": batches_in_update / update_time,
-                    "s_per_step": step_times[-1],
-                    "peak_mem_gb": torch.cuda.max_memory_allocated(device) / 2**30,
-                    
+                    "train/loss": loss.item(),  # last micro-batch of the step
+                    "train/lr": lr,
+                    "perf/s_per_step": step_times[-1],
+                    "perf/tokens_per_s": tokens_in_update / step_times[-1],
+                    "mem/peak_gb": torch.cuda.max_memory_allocated(device) / 2**30,
                     },
                     step=update_step,
                 )
@@ -674,12 +690,6 @@ def main(args):
         )
 
         if global_rank == 0:
-            wandb.log({
-                "final_eval_loss": total_loss,
-                "final_eval_tokens": evaluated_on_tokens,
-                },
-                step=update_step,
-            )
             logger.info(f"Final eval loss: {total_loss}")
         log_metrics({
             "final": True,
@@ -733,6 +743,8 @@ def main(args):
         with open(f"{os.path.join(args.general_save_dir, args.save_dir)}/wandb.json", "w") as f:
             json.dump(wandb_info, f, indent=4)
 
+    if global_rank == 0:
+        wandb.finish()
     logger.info("Script finished successfully")
     print(f"Rank {global_rank} finished successfully")
 

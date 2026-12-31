@@ -6,6 +6,7 @@ Launch the FRUGAL-Muon grid:  p x B x {split, shared}  (+ p = 1 = plain Muon), a
   python scripts/muon/run_grid.py --dry_run                      # print the commands only
   python scripts/muon/run_grid.py --densities 0.25 --batch_sizes 512 --lmos split shared   # pilot subset
   python scripts/muon/run_grid.py --schedule wsd                 # cosine | constant | wsd
+  python scripts/muon/run_grid.py --gpus 0,1 --wandb --wandb_project frugal-muon   # + Weights & Biases
 
 Budget: --max_tokens (default 2000 steps at B=512 x 256 = 262,144,000 tokens) -> B=128: 8000 steps,
 B=256: 4000, B=512: 2000, B=1024: 1000.  Eval every --eval_every_tokens (default 1/8 of the budget).
@@ -48,7 +49,11 @@ def parse():
     ap.add_argument("--micro_batch_size", type=int, default=128, help="per-GPU sequences per forward")
     ap.add_argument("--gpus", default="0", help="comma-separated GPU ids; one run per GPU at a time")
     ap.add_argument("--results_dir", default="results")
-    ap.add_argument("--wandb", action="store_true")
+    ap.add_argument("--wandb", action="store_true", help="log every run to Weights & Biases")
+    ap.add_argument("--wandb_project", default="frugal-muon")
+    ap.add_argument("--wandb_entity", default=None, help="team/user (default: your wandb default entity)")
+    ap.add_argument("--wandb_group", default=None, help="default: grid-<schedule>")
+    ap.add_argument("--wandb_offline", action="store_true", help="no internet: log to ./wandb, later `wandb sync`")
     ap.add_argument("--dry_run", action="store_true")
     ap.add_argument("--extra", default="", help="extra args appended to every torchrun_main.py call")
     return ap.parse_args()
@@ -96,6 +101,14 @@ def command(a, r):
     ]
     if not a.wandb:
         cmd.append("--no_wandb")
+    else:
+        tags = [r["lmo"], f"p{r['density']:g}", f"B{r['B']}", f"lr{r['lr']:g}", a.schedule, f"seed{r['seed']}"]
+        cmd += ["--wandb_project", a.wandb_project, "--wandb_group", a.wandb_group or f"grid-{a.schedule}",
+                "--wandb_run_name", r["name"], "--tags", ",".join(tags)]
+        if a.wandb_entity:
+            cmd += ["--wandb_entity", a.wandb_entity]
+        if a.wandb_offline:
+            cmd.append("--wandb_offline")
     if a.extra:
         cmd += a.extra.split()
     return cmd
