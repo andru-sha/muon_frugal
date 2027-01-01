@@ -46,7 +46,9 @@ def parse():
     ap.add_argument("--update_gap", type=int, default=200)
     ap.add_argument("--muon_scale", default="moonlight")
     ap.add_argument("--model", default="Qwen/Qwen2.5-0.5B")
-    ap.add_argument("--micro_batch_size", type=int, default=128, help="per-GPU sequences per forward")
+    ap.add_argument("--micro_batch_size", type=int, default=64,
+                    help="sequences per forward; total batch B is reached by gradient accumulation (B / micro), "
+                         "so B and lr are unchanged. 64 keeps the peak well under --reserve_gpu_gb 60")
     ap.add_argument("--gpus", default="any",
                     help="'any' (default): each run waits on its own for ANY torch-visible GPU with "
                          "--reserve_gpu_gb free, polling every --gpu_poll_s s, and grabs it at once; "
@@ -56,8 +58,8 @@ def parse():
     ap.add_argument("--candidate_gpus", default=None, help="with --gpus any: restrict to these torch indices, e.g. 2,3")
     ap.add_argument("--need_mb", type=int, default=0,
                     help="before each run wait until the GPU has at least this much free memory (0 = no check)")
-    ap.add_argument("--reserve_gpu_gb", type=float, default=75.0,
-                    help="each run grabs this much GPU memory at startup so nobody takes it (peak ~68 GB); 0 = off")
+    ap.add_argument("--reserve_gpu_gb", type=float, default=60.0,
+                    help="each run waits for and grabs this much GPU memory at startup so nobody takes it; 0 = off")
     ap.add_argument("--oom_retries", type=int, default=100,
                     help="a run that dies with CUDA OOM is re-queued (wait for memory, retry) this many times "
                          "before it counts as failed")

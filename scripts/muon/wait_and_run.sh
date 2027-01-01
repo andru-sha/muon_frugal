@@ -10,13 +10,14 @@
 # Only GPUs visible to torch count (nvtop / nvidia-smi can show GPUs CUDA here cannot use): scripts/muon/gpu_free.py
 # A run that dies with CUDA OOM is re-queued by run_grid.py (no retry used up).
 # Each run grabs RESERVE_GB of GPU memory as its very first step (kept in the PyTorch cache) so nobody takes it.
-# Env: RESERVE_GB (75)  SLOTS (1 = runs at a time)  GPU_POLL_S (2)  CONDA_ENV (frugal)  RETRY_S (60)  MAX_RETRIES (20)
+# Env: RESERVE_GB (60)  MICRO (64 = sequences per forward; B is reached by accumulation)  SLOTS (1 = runs at a time)  GPU_POLL_S (2)  CONDA_ENV (frugal)  RETRY_S (60)  MAX_RETRIES (20)
 #      WANDB_ARGS ("--wandb --wandb_offline"; set to "" to disable wandb)
 # Upload offline wandb runs later from a machine with access:  wandb sync wandb/offline-run-*
 set -u
 SLOTS=${SLOTS:-1}
 GPU_POLL_S=${GPU_POLL_S:-2}
-RESERVE_GB=${RESERVE_GB:-75}
+RESERVE_GB=${RESERVE_GB:-60}
+MICRO=${MICRO:-64}
 CONDA_ENV=${CONDA_ENV:-frugal}
 RETRY_S=${RETRY_S:-60}
 MAX_RETRIES=${MAX_RETRIES:-20}
@@ -38,7 +39,7 @@ while true; do
 "polling every ${GPU_POLL_S}s, and grabs it immediately"
     # shellcheck disable=SC2086
     python scripts/muon/run_grid.py --gpus any --slots "$SLOTS" --gpu_poll_s "$GPU_POLL_S" \
-        --reserve_gpu_gb "$RESERVE_GB" $WANDB_ARGS "$@"
+        --reserve_gpu_gb "$RESERVE_GB" --micro_batch_size "$MICRO" $WANDB_ARGS "$@"
     code=$?
     if [ $code -eq 0 ]; then
         echo "[$(ts)] grid finished"
