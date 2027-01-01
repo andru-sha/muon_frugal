@@ -155,6 +155,8 @@ def parse_args(args):
     parser.add_argument("--eval_tokens", type=training_utils.max_train_tokens_to_number, default=10_000_000,
                         help="Number of non-pad validation tokens per evaluation.")
     parser.add_argument("--eval_at_start", default=False, action=argparse.BooleanOptionalAction)
+    parser.add_argument("--val_cache_dir", type=str, default="cache",
+                        help="tokenized validation docs are cached here once (same docs/batches as streaming); '' = stream")
     parser.add_argument("--metrics_file", type=str, default=None,
                         help="JSONL with val loss vs tokens, s/step, peak memory, optimizer state size.")
     parser.add_argument("--no_wandb", default=False, action="store_true")
@@ -250,36 +252,82 @@ def parse_args(args):
     return args
 
 @torch.no_grad()
+def _val_cache_path():
+    tok = (args.tokenizer or args.model_name_or_path or "t5-base").replace("/", "__")
+    return os.path.join(args.val_cache_dir, f"c4val_seed42_{tok}_L{args.max_length}_T{args.eval_tokens}.pt")
+
+
+def _build_val_cache(preprocess_batched, pad_idx, path):
+    """Tokenize the same documents the streaming eval would use (shuffled C4 validation, seed 42, padded to
+    max_length) once and save them. Enough documents are kept for any eval batch size up to 4096."""
+    t0 = time.time()
+    val_data = datasets.load_dataset("allenai/c4", "en", split="validation", streaming=True).shuffle(seed=42)
+    mapped = val_data.map(preprocess_batched, batched=True, remove_columns=["text", "timestamp", "url"])
+    ids, masks, tokens, extra = [], [], 0, None
+    for ex in mapped:
+        ids.append(torch.tensor(ex["input_ids"], dtype=torch.int32))
+        masks.append(torch.tensor(ex["attention_mask"], dtype=torch.int8))
+        tokens += int((ids[-1] != pad_idx).sum())
+        if extra is None and tokens > args.eval_tokens:
+            extra = 4096
+        elif extra is not None:
+            extra -= 1
+            if extra <= 0:
+                break
+    cache = {"input_ids": torch.stack(ids), "attention_mask": torch.stack(masks)}
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + f".tmp{os.getpid()}"
+    torch.save(cache, tmp)
+    os.replace(tmp, path)
+    logger.info(f"Built validation cache {path}: {len(ids)} docs in {time.time() - t0:.0f}s")
+    return cache
+
+
+_VAL_CACHE = None
+
+
+@torch.no_grad()
 def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, device, batch_size):
+    """Same eval as before (same documents, same batches, fp32 forward, mean of per-batch losses), but the
+    tokenized documents come from a local cache built once, instead of streaming + tokenizing every time."""
+    global _VAL_CACHE
     _time = time.time()
     was_training = model.training
     model.eval()
-    val_data = datasets.load_dataset("allenai/c4", "en", split="validation", streaming=True)
-
-    val_data = val_data.shuffle(seed=42)
-    logger.info(f"Loaded validation dataset in {time.time() - _time:.2f} seconds")
-
-    if not args.single_gpu:
-        val_data = datasets.distributed.split_dataset_by_node(val_data, rank=global_rank, world_size=world_size)
-
-    val_data_mapped = val_data.map(
-        preprocess_batched,
-        batched=True,
-        remove_columns=["text", "timestamp", "url"],
-    )
-    val_data_mapped.batch = lambda batch_size: training_utils.batch_fn(val_data_mapped, batch_size)
+    use_cache = args.val_cache_dir and world_size == 1
+    if use_cache:
+        if _VAL_CACHE is None:
+            path = _val_cache_path()
+            _VAL_CACHE = torch.load(path) if os.path.exists(path) else _build_val_cache(preprocess_batched, pad_idx, path)
+        n = _VAL_CACHE["input_ids"].size(0)
+        batches = ({"input_ids": _VAL_CACHE["input_ids"][i:i + batch_size].long(),
+                    "attention_mask": _VAL_CACHE["attention_mask"][i:i + batch_size].long()}
+                   for i in range(0, n, batch_size))
+    else:
+        val_data = datasets.load_dataset("allenai/c4", "en", split="validation", streaming=True)
+        val_data = val_data.shuffle(seed=42)
+        if not args.single_gpu:
+            val_data = datasets.distributed.split_dataset_by_node(val_data, rank=global_rank, world_size=world_size)
+        val_data_mapped = val_data.map(
+            preprocess_batched,
+            batched=True,
+            remove_columns=["text", "timestamp", "url"],
+        )
+        batches = training_utils.batch_fn(val_data_mapped, batch_size)
 
     target_eval_tokens = args.eval_tokens
     evaluated_on_tokens = 0
     total_loss = torch.tensor(0.0).to(device)
     total_batches = 0
-    logger.info(f"Eval set prepared in {time.time() - _time:.2f} seconds")
+    t_model = 0.0
+    logger.info(f"Eval set prepared in {time.time() - _time:.2f} seconds ({'cache' if use_cache else 'streaming'})")
 
-    for batch in val_data_mapped.batch(batch_size=batch_size):
+    for batch in batches:
         if evaluated_on_tokens > target_eval_tokens:
             break
         total_batches += 1
 
+        t_m = time.time()
         batch = {k: v.to(device) for k, v in batch.items()}
         labels = batch["input_ids"].clone()
         labels[labels == pad_idx] = -100
@@ -287,6 +335,11 @@ def evaluate_model(model, preprocess_batched, pad_idx, global_rank, world_size, 
         total_loss += loss.detach()
 
         evaluated_on_tokens += (batch["input_ids"] != pad_idx).sum().item() * world_size
+        t_model += time.time() - t_m
+    if use_cache and evaluated_on_tokens <= target_eval_tokens:
+        logger.warning("validation cache ran out before eval_tokens; delete it to rebuild")
+    logger.info(f"Eval: {total_batches} batches, {evaluated_on_tokens} tokens, {time.time() - _time:.0f}s total, "
+                f"{t_model:.0f}s in forward")
 
     total_loss = total_loss / total_batches
 
