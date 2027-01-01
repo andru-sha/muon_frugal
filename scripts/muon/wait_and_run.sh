@@ -11,8 +11,10 @@
 # A run that dies with CUDA OOM is re-queued by run_grid.py (no retry used up).
 # Each run grabs RESERVE_GB of GPU memory as its very first step (kept in the PyTorch cache) so nobody takes it.
 # Env: RESERVE_GB (60)  MICRO (64 = sequences per forward; B is reached by accumulation)  SLOTS (1 = runs at a time)  GPU_POLL_S (2)  CONDA_ENV (frugal)  RETRY_S (60)  MAX_RETRIES (20)
-#      WANDB_ARGS ("--wandb --wandb_offline"; set to "" to disable wandb)
-# Upload offline wandb runs later from a machine with access:  wandb sync wandb/offline-run-*
+#      WANDB_ARGS ("--wandb": online, to the host saved by `wandb login --host=...` or $WANDB_BASE_URL;
+#                  falls back to offline if the host is unreachable; "--wandb --wandb_offline" = always offline;
+#                  "" = no wandb)
+# Upload offline runs later:  wandb sync wandb/offline-run-*
 set -u
 SLOTS=${SLOTS:-1}
 GPU_POLL_S=${GPU_POLL_S:-2}
@@ -21,7 +23,7 @@ MICRO=${MICRO:-64}
 CONDA_ENV=${CONDA_ENV:-frugal}
 RETRY_S=${RETRY_S:-60}
 MAX_RETRIES=${MAX_RETRIES:-20}
-WANDB_ARGS=${WANDB_ARGS---wandb --wandb_offline}
+WANDB_ARGS=${WANDB_ARGS---wandb}   # online to the host of `wandb login --host=...`; auto offline if unreachable
 
 cd "$(dirname "$0")/../.." || exit 1
 if [ -f ~/miniconda3/etc/profile.d/conda.sh ]; then

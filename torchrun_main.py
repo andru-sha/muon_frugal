@@ -126,6 +126,37 @@ from safetensors.torch import load_model
 
 transformers.logging.set_verbosity_error()
 
+def _wandb_base_url():
+    """Host from WANDB_BASE_URL or from `wandb login --host=...` (saved in the wandb settings file)."""
+    if os.environ.get("WANDB_BASE_URL"):
+        return os.environ["WANDB_BASE_URL"]
+    import configparser
+    cfg = os.path.join(os.environ.get("WANDB_CONFIG_DIR", os.path.expanduser("~/.config/wandb")), "settings")
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(cfg)
+        return cp.get("default", "base_url", fallback="https://api.wandb.ai")
+    except Exception:
+        return "https://api.wandb.ai"
+
+
+def _wandb_host_reachable(timeout=15):
+    import urllib.request
+    import urllib.error
+    url = _wandb_base_url().rstrip("/")
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "frugal-muon"}), timeout=timeout)
+        ok = True
+    except urllib.error.HTTPError as ex:  # the server answered (e.g. 401/404 on the root): reachable,
+        ok = ex.code != 403               # except a 403 block (wandb.ai from this region)
+    except Exception:
+        ok = False
+    if not ok:
+        logger.warning(f"wandb host {url} is not reachable: logging offline to ./wandb "
+                       f"(upload later with `wandb sync wandb/offline-run-*`)")
+    return ok
+
+
 def parse_args(args):
     parser = argparse.ArgumentParser()
 
@@ -499,8 +530,10 @@ def main(args):
         os.environ["WANDB_MODE"] = "disabled"
     elif args.wandb_offline:
         os.environ["WANDB_MODE"] = "offline"
+    elif global_rank == 0 and not _wandb_host_reachable():
+        os.environ["WANDB_MODE"] = "offline"
     if global_rank == 0:
-        run = wandb.init(
+        init_kwargs = dict(
             project=args.wandb_project or os.environ.get("WANDB_PROJECT", "frugal"),
             entity=args.wandb_entity,
             group=args.wandb_group,
@@ -509,6 +542,13 @@ def main(args):
             id=wandb_id,
             resume=wandb_resume,
         )
+        try:
+            run = wandb.init(**init_kwargs, settings=wandb.Settings(init_timeout=180))
+        except Exception as ex:  # server down / auth problem: never kill the run because of logging
+            logger.warning(f"wandb.init failed ({type(ex).__name__}: {ex}); falling back to offline mode")
+            os.environ["WANDB_MODE"] = "offline"
+            run = wandb.init(**init_kwargs)
+        logger.info(f"wandb mode: {os.environ.get('WANDB_MODE', 'online')}, url: {getattr(run, 'url', None)}")
         # val / memory charts against tokens (equal-token comparison across batch sizes)
         wandb.define_metric("tokens_seen")
         for key in ("val/*", "train/*", "perf/*", "mem/*"):

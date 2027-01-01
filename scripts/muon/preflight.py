@@ -314,7 +314,12 @@ def check_wandb():
         return
     user = wandb.Api(timeout=20).viewer
     name = getattr(user, "username", None) or getattr(user, "entity", None) or "?"
-    report("wandb login", "OK", f"logged in as {name}, default entity {getattr(user, 'entity', '?')}")
+    try:
+        from torchrun_main import _wandb_base_url
+        host = _wandb_base_url()
+    except Exception:
+        host = os.environ.get("WANDB_BASE_URL", "?")
+    report("wandb login", "OK", f"host {host}, logged in as {name}, default entity {getattr(user, 'entity', '?')}")
 
 
 # ----------------------------------------------------------------------------- main
