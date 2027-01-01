@@ -47,7 +47,13 @@ def parse():
     ap.add_argument("--muon_scale", default="moonlight")
     ap.add_argument("--model", default="Qwen/Qwen2.5-0.5B")
     ap.add_argument("--micro_batch_size", type=int, default=128, help="per-GPU sequences per forward")
-    ap.add_argument("--gpus", default="0", help="comma-separated GPU ids as in nvidia-smi; one run per GPU at a time")
+    ap.add_argument("--gpus", default="any",
+                    help="'any' (default): each run waits on its own for ANY torch-visible GPU with "
+                         "--reserve_gpu_gb free, polling every --gpu_poll_s s, and grabs it at once; "
+                         "or comma-separated torch GPU indices, one run per GPU at a time")
+    ap.add_argument("--slots", type=int, default=1, help="with --gpus any: how many runs at the same time")
+    ap.add_argument("--gpu_poll_s", type=float, default=2.0)
+    ap.add_argument("--candidate_gpus", default=None, help="with --gpus any: restrict to these torch indices, e.g. 2,3")
     ap.add_argument("--need_mb", type=int, default=0,
                     help="before each run wait until the GPU has at least this much free memory (0 = no check)")
     ap.add_argument("--reserve_gpu_gb", type=float, default=75.0,
@@ -108,6 +114,10 @@ def command(a, r):
         "--seed", str(r["seed"]), "--dtype", "fp32", "--amp", "--single_gpu",
         "--reserve_gpu_gb", str(a.reserve_gpu_gb),
     ]
+    if a.gpus == "any":
+        cmd += ["--wait_for_gpu", "--gpu_poll_s", str(a.gpu_poll_s)]
+        if a.candidate_gpus:
+            cmd += ["--candidate_gpus", a.candidate_gpus]
     if not a.wandb:
         cmd.append("--no_wandb")
     else:
@@ -175,21 +185,31 @@ def main():
             print(" ".join(command(a, r)))
         return
 
-    gpus = a.gpus.split(",")
+    if a.gpus == "any":
+        assert a.reserve_gpu_gb > 0, "--gpus any needs --reserve_gpu_gb > 0"
+        gpus = [f"any{k}" for k in range(a.slots)]
+    else:
+        gpus = a.gpus.split(",")
     free, active, failed, ooms = list(gpus), {}, [], {}
     queue = list(todo)
     while queue or active:
         while queue and free:
             r, gpu = queue.pop(0), free.pop(0)
-            wait_for_memory(gpu, a.need_mb)
+            if not gpu.startswith("any"):
+                wait_for_memory(gpu, a.need_mb)
             log = open(os.path.join(a.results_dir, "logs", r["name"] + ".log"), "w")
             # gpu = torch index in this environment (same CUDA_DEVICE_ORDER is inherited by the child)
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
+            env = dict(os.environ)
+            if gpu.startswith("any"):
+                env.pop("CUDA_VISIBLE_DEVICES", None)  # the run picks its GPU itself
+            else:
+                env["CUDA_VISIBLE_DEVICES"] = gpu
             if "expandable_segments" in env.get("PYTORCH_CUDA_ALLOC_CONF", ""):
                 env.pop("PYTORCH_CUDA_ALLOC_CONF")  # would let the memory reserve go back to the driver
             proc = subprocess.Popen(command(a, r), stdout=log, stderr=subprocess.STDOUT, env=env)
             active[proc] = (r, gpu, log, time.time())
-            print(f"[start] gpu {gpu}: {r['name']}", flush=True)
+            print(f"[start] {'slot ' + gpu[3:] + ' (waiting for a free GPU)' if gpu.startswith('any') else 'gpu ' + gpu}: "
+                  f"{r['name']}", flush=True)
         time.sleep(10)
         for proc in [p for p in active if p.poll() is not None]:
             r, gpu, log, t0 = active.pop(proc)

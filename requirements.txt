@@ -12,5 +12,6 @@ matplotlib
 loguru
 tqdm
 wandb
+nvidia-ml-py
 packaging
 pytest

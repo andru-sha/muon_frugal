@@ -8,35 +8,92 @@ import argparse
 import torch
 
 
+def _cli_value(name, default=None, flag=False):
+    argv = sys.argv[1:]
+    for i, x in enumerate(argv):
+        if x == name:
+            return True if flag else (argv[i + 1] if i + 1 < len(argv) else default)
+        if not flag and x.startswith(name + "="):
+            return x.split("=", 1)[1]
+    return default
+
+
+def _free_bytes_fn(candidates):
+    """Free memory per torch device index. Uses NVML by device UUID (no CUDA context, cheap to poll),
+    falls back to torch.cuda.mem_get_info (creates a CUDA context on each polled device)."""
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        handles = {}
+        for i in candidates:
+            uuid = str(torch.cuda.get_device_properties(i).uuid)
+            uuid = uuid if uuid.startswith("GPU-") else "GPU-" + uuid
+            handles[i] = pynvml.nvmlDeviceGetHandleByUUID(uuid)
+        return lambda i: pynvml.nvmlDeviceGetMemoryInfo(handles[i]).free, "nvml"
+    except Exception:
+        return lambda i: torch.cuda.mem_get_info(i)[0], "torch"
+
+
 def _reserve_gpu_memory_early():
     """Grab --reserve_gpu_gb of GPU memory right at startup (before slow imports, model and data loading):
     allocate one big tensor and free it. The memory stays in PyTorch's caching allocator, so other
     processes cannot take it, and our own later allocations are served from it (large blocks are split).
-    Raises CUDA OOM if not enough memory is free (run_grid.py then re-queues the run)."""
-    gb = 0.0
-    argv = sys.argv[1:]
-    for i, x in enumerate(argv):
-        if x == "--reserve_gpu_gb" and i + 1 < len(argv):
-            gb = float(argv[i + 1])
-        elif x.startswith("--reserve_gpu_gb="):
-            gb = float(x.split("=", 1)[1])
+
+    --wait_for_gpu: poll every --gpu_poll_s seconds all torch-visible GPUs (or --candidate_gpus) and grab the
+    first one that has the memory, the moment it frees up. Returns (reserved_gb, chosen torch device index).
+    Without --wait_for_gpu: allocate on LOCAL_RANK right away (CUDA OOM if not free; run_grid re-queues)."""
+    gb = float(_cli_value("--reserve_gpu_gb", 0.0))
     if gb <= 0 or not torch.cuda.is_available():
-        return 0.0
+        return 0.0, None
     if "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
         print("WARNING: expandable_segments is on, the reserved memory may be returned to the driver", flush=True)
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
-    t0 = time.time()
-    x = torch.empty(int(gb * 2**30), dtype=torch.uint8, device="cuda")
-    del x
-    print(f"reserved {gb:.0f} GB of GPU memory in the PyTorch cache "
-          f"({torch.cuda.memory_reserved() / 2**30:.1f} GB reserved, {time.time() - t0:.1f}s)", flush=True)
-    return gb
+    nbytes = int(gb * 2**30)
+    wait = _cli_value("--wait_for_gpu", flag=True)
+    if not wait:
+        dev = int(os.environ.get("LOCAL_RANK", 0))
+        torch.cuda.set_device(dev)
+        x = torch.empty(nbytes, dtype=torch.uint8, device=f"cuda:{dev}")
+        del x
+        print(f"reserved {gb:.0f} GB on cuda:{dev}", flush=True)
+        return gb, None
+
+    poll_s = float(_cli_value("--gpu_poll_s", 2.0))
+    cand = _cli_value("--candidate_gpus", None)
+    candidates = [int(c) for c in cand.split(",")] if cand else list(range(torch.cuda.device_count()))
+    free_of, how = _free_bytes_fn(candidates)
+    need = nbytes + int(1.5 * 2**30)  # + CUDA context / workspace
+    print(f"waiting for a GPU with {need / 2**30:.0f} GB free among torch devices {candidates} "
+          f"(poll every {poll_s:g}s via {how})", flush=True)
+    t0 = last = time.time()
+    while True:
+        frees = {}
+        for i in candidates:
+            try:
+                frees[i] = free_of(i)
+            except Exception:
+                frees[i] = 0
+            if frees[i] >= need:
+                try:
+                    torch.cuda.set_device(i)
+                    x = torch.empty(nbytes, dtype=torch.uint8, device=f"cuda:{i}")
+                    del x
+                except torch.cuda.OutOfMemoryError:  # somebody was faster
+                    torch.cuda.empty_cache()
+                    continue
+                print(f"reserved {gb:.0f} GB on torch device {i} after {(time.time() - t0) / 60:.1f} min of waiting "
+                      f"({torch.cuda.memory_reserved(i) / 2**30:.1f} GB in PyTorch cache)", flush=True)
+                return gb, i
+        if time.time() - last > 300:
+            last = time.time()
+            print(f"still waiting ({(last - t0) / 60:.0f} min); free GB per torch device: "
+                  + ", ".join(f"{i}: {f / 2**30:.0f}" for i, f in frees.items()), flush=True)
+        time.sleep(poll_s)
 
 
 if __name__ == "__main__":
-    _RESERVED_GB = _reserve_gpu_memory_early()
+    _RESERVED_GB, _GPU_INDEX = _reserve_gpu_memory_early()
 else:
-    _RESERVED_GB = 0.0
+    _RESERVED_GB, _GPU_INDEX = 0.0, None
 
 import numpy as np
 import torch.nn as nn
@@ -103,6 +160,10 @@ def parse_args(args):
     parser.add_argument("--no_wandb", default=False, action="store_true")
     parser.add_argument("--reserve_gpu_gb", type=float, default=0.0,
                         help="grab this much GPU memory at startup and keep it in the PyTorch cache (0 = off)")
+    parser.add_argument("--wait_for_gpu", default=False, action="store_true",
+                        help="with --reserve_gpu_gb: poll all visible GPUs and grab the first with enough free memory")
+    parser.add_argument("--gpu_poll_s", type=float, default=2.0)
+    parser.add_argument("--candidate_gpus", type=str, default=None, help="torch indices to consider, e.g. 2,3")
     parser.add_argument("--wandb_project", type=str, default=None, help="default: $WANDB_PROJECT or 'frugal'")
     parser.add_argument("--wandb_entity", type=str, default=None, help="team / user; default: your wandb default")
     parser.add_argument("--wandb_group", type=str, default=None, help="group runs in the UI, e.g. the grid name")
@@ -251,6 +312,9 @@ def main(args):
     assert "LOCAL_RANK" in os.environ, "torchrun should set LOCAL_RANK"
     global_rank = int(os.environ['RANK'])
     local_rank = int(os.environ["LOCAL_RANK"])
+    if _GPU_INDEX is not None:  # --wait_for_gpu picked a device (single process)
+        assert int(os.environ["WORLD_SIZE"]) == 1, "--wait_for_gpu is for single-GPU runs"
+        local_rank = _GPU_INDEX
     world_size = int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
     
